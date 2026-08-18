@@ -188,11 +188,11 @@ body{{margin:0;background:#f4f8f8;color:#0d5c63;font-family:-apple-system,BlinkM
 main{{max-width:420px;margin:14vh auto;padding:32px 24px;text-align:center}}
 .icon{{width:72px;height:72px;margin:0 auto 22px;border-radius:50%;display:grid;place-items:center;background:{color};color:white;font-size:42px;font-weight:700}}
 h1{{font-size:25px}}p{{font-size:17px;line-height:1.7;color:#41565f}}
-button{{margin-top:22px;width:100%;padding:15px;border:0;border-radius:12px;background:#0d5c63;color:white;font-size:17px}}
+.return-button{{display:block;box-sizing:border-box;margin-top:22px;width:100%;padding:15px;border-radius:12px;background:#0d5c63;color:white;font-size:17px;text-decoration:none}}
 </style>
 </head>
 <body><main><div class="icon">{icon}</div><h1>{title}</h1><p>{message}</p>
-<button onclick="window.close()">關閉並回到 LINE</button></main></body></html>"""
+<a class="return-button" href="https://lin.ee/uwmOjc0" target="_top">返回 LINE 官方帳號</a></main></body></html>"""
     return html, status, {"Content-Type": "text/html; charset=utf-8"}
 
 
