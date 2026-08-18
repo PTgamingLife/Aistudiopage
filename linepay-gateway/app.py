@@ -25,6 +25,16 @@ FRONTEND_URL = os.environ.get(
 )
 ALLOWED_ORIGIN = "https://ptgaminglife.github.io"
 DB_PATH = Path(os.environ.get("LINEPAY_DB_PATH", "/var/lib/linepay-gateway/orders.db"))
+FACIALMONITOR_CHECKOUT_SECRET = os.environ.get(
+    "FACIALMONITOR_CHECKOUT_SECRET", ""
+).strip()
+FACIALMONITOR_FULFILL_URL = os.environ.get(
+    "FACIALMONITOR_FULFILL_URL",
+    "https://wcemkmwrlvijxxwybrgs.supabase.co/functions/v1/payment-fulfill",
+).strip()
+FACIALMONITOR_PRICE = 60
+FACIALMONITOR_CREDITS = 1
+FACIALMONITOR_PRODUCT = "facial-scan-single"
 
 PLANS = {
     "earlybird": {"amount": 8800, "label": "早鳥價"},
@@ -51,6 +61,21 @@ def init_db():
                 email TEXT NOT NULL,
                 plan TEXT NOT NULL,
                 amount INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS facialmonitor_orders (
+                order_id TEXT PRIMARY KEY,
+                transaction_id TEXT UNIQUE,
+                sb_user_id TEXT NOT NULL,
+                line_user_id TEXT NOT NULL,
+                amount INTEGER NOT NULL,
+                credits INTEGER NOT NULL,
                 status TEXT NOT NULL,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
@@ -120,6 +145,83 @@ def clean_text(value, max_length):
     if not isinstance(value, str):
         return ""
     return value.strip()[:max_length]
+
+
+def checkout_signature(user_id, line_user_id, expires):
+    payload = f"{user_id}\n{line_user_id}\n{expires}"
+    digest = hmac.new(
+        FACIALMONITOR_CHECKOUT_SECRET.encode("utf-8"),
+        payload.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+
+
+def valid_checkout(user_id, line_user_id, expires, supplied_signature):
+    if not FACIALMONITOR_CHECKOUT_SECRET or not supplied_signature:
+        return False
+    try:
+        uuid.UUID(user_id)
+        expires_int = int(expires)
+    except (ValueError, TypeError):
+        return False
+    now = int(time.time())
+    if expires_int < now or expires_int > now + 3600:
+        return False
+    if not line_user_id.startswith("U") or len(line_user_id) > 80:
+        return False
+    expected = checkout_signature(user_id, line_user_id, expires_int)
+    return hmac.compare_digest(expected, supplied_signature)
+
+
+def facialmonitor_page(title, message, success=False, status=200):
+    color = "#22C1C3" if success else "#D9534F"
+    icon = "✓" if success else "!"
+    html = f"""<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+body{{margin:0;background:#f4f8f8;color:#0d5c63;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}}
+main{{max-width:420px;margin:14vh auto;padding:32px 24px;text-align:center}}
+.icon{{width:72px;height:72px;margin:0 auto 22px;border-radius:50%;display:grid;place-items:center;background:{color};color:white;font-size:42px;font-weight:700}}
+h1{{font-size:25px}}p{{font-size:17px;line-height:1.7;color:#41565f}}
+button{{margin-top:22px;width:100%;padding:15px;border:0;border-radius:12px;background:#0d5c63;color:white;font-size:17px}}
+</style>
+</head>
+<body><main><div class="icon">{icon}</div><h1>{title}</h1><p>{message}</p>
+<button onclick="window.close()">關閉並回到 LINE</button></main></body></html>"""
+    return html, status, {"Content-Type": "text/html; charset=utf-8"}
+
+
+def fulfill_facialmonitor_order(order):
+    try:
+        response = requests.post(
+            FACIALMONITOR_FULFILL_URL,
+            json={
+                "orderId": order["order_id"],
+                "transactionId": order["transaction_id"],
+                "userId": order["sb_user_id"],
+                "lineUserId": order["line_user_id"],
+                "productCode": FACIALMONITOR_PRODUCT,
+                "amount": order["amount"],
+                "credits": order["credits"],
+            },
+            headers={
+                "Content-Type": "application/json",
+                "X-Checkout-Secret": FACIALMONITOR_CHECKOUT_SECRET,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        return bool(response.json().get("ok"))
+    except Exception:
+        app.logger.exception(
+            "Facialmonitor fulfillment failed for order %s", order["order_id"]
+        )
+        return False
 
 
 @app.after_request
@@ -267,6 +369,147 @@ def payment_confirm():
         ("confirm_error_" + code, int(time.time()), order_id),
     )
     return frontend_redirect("failed")
+
+
+@app.get("/facialmonitor/start")
+def facialmonitor_start():
+    if rate_limited(client_ip()):
+        return facialmonitor_page("請稍後再試", "操作次數過多，請稍候再重新點選「購買次數」。", status=429)
+
+    user_id = clean_text(request.args.get("userId"), 36)
+    line_user_id = clean_text(request.args.get("lineUserId"), 80)
+    expires = clean_text(request.args.get("expires"), 12)
+    supplied_signature = clean_text(request.args.get("signature"), 64)
+    if not valid_checkout(user_id, line_user_id, expires, supplied_signature):
+        return facialmonitor_page("付款連結已失效", "請回到官方帳號，重新點選「購買次數」。", status=400)
+
+    order_id = f"FM{int(time.time())}{secrets.token_hex(4)}"
+    now = int(time.time())
+    db_execute(
+        """INSERT INTO facialmonitor_orders
+           (order_id, sb_user_id, line_user_id, amount, credits, status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, 'created', ?, ?)""",
+        (
+            order_id, user_id, line_user_id, FACIALMONITOR_PRICE,
+            FACIALMONITOR_CREDITS, now, now,
+        ),
+    )
+
+    payload = {
+        "amount": FACIALMONITOR_PRICE,
+        "currency": "TWD",
+        "orderId": order_id,
+        "packages": [
+            {
+                "id": order_id,
+                "amount": FACIALMONITOR_PRICE,
+                "name": "看見健康 AI",
+                "products": [
+                    {
+                        "name": "面舌診檢測 1 次",
+                        "quantity": 1,
+                        "price": FACIALMONITOR_PRICE,
+                    }
+                ],
+            }
+        ],
+        "redirectUrls": {
+            "confirmUrl": f"{PUBLIC_BASE_URL}/api/facialmonitor/payments/confirm",
+            "cancelUrl": f"{PUBLIC_BASE_URL}/api/facialmonitor/payments/cancel?orderId={order_id}",
+        },
+    }
+
+    try:
+        result = linepay_post("/v4/payments/request", payload, timeout=45)
+    except Exception:
+        app.logger.exception("Facialmonitor LINE Pay request failed for %s", order_id)
+        db_execute(
+            "UPDATE facialmonitor_orders SET status='request_error', updated_at=? WHERE order_id=?",
+            (int(time.time()), order_id),
+        )
+        return facialmonitor_page("暫時無法付款", "LINE Pay 服務忙碌中，請稍後再試。", status=502)
+
+    if result.get("returnCode") != "0000" or not result.get("info"):
+        code = str(result.get("returnCode", "unknown"))
+        db_execute(
+            "UPDATE facialmonitor_orders SET status=?, updated_at=? WHERE order_id=?",
+            ("rejected_" + code, int(time.time()), order_id),
+        )
+        return facialmonitor_page("無法建立付款", f"LINE Pay 回覆代碼：{code}，請稍後再試。", status=502)
+
+    info = result["info"]
+    transaction_id = str(info.get("transactionId", ""))
+    payment_urls = info.get("paymentUrl") or {}
+    destination = payment_urls.get("app") or payment_urls.get("web")
+    if not transaction_id or not destination:
+        return facialmonitor_page("付款資料不完整", "請稍後重新操作。", status=502)
+
+    db_execute(
+        "UPDATE facialmonitor_orders SET transaction_id=?, status='reserved', updated_at=? WHERE order_id=?",
+        (transaction_id, int(time.time()), order_id),
+    )
+    return redirect(destination, code=303)
+
+
+@app.get("/api/facialmonitor/payments/confirm")
+def facialmonitor_confirm():
+    transaction_id = clean_text(request.args.get("transactionId"), 40)
+    order_id = clean_text(request.args.get("orderId"), 48)
+    order = db_one("SELECT * FROM facialmonitor_orders WHERE order_id=?", (order_id,))
+    if not order or order["transaction_id"] != transaction_id:
+        return facialmonitor_page("付款驗證失敗", "訂單資料不一致，請聯絡客服。", status=400)
+
+    if order["status"] == "paid":
+        return facialmonitor_page("付款成功", "1 次面舌診檢測已入帳。", success=True)
+
+    if order["status"] != "paid_unfulfilled":
+        uri = f"/v4/payments/{transaction_id}/confirm"
+        payload = {"amount": order["amount"], "currency": "TWD"}
+        try:
+            result = linepay_post(uri, payload, timeout=50)
+        except Exception:
+            app.logger.exception("Facialmonitor confirmation failed for %s", order_id)
+            return facialmonitor_page("付款確認中", "目前無法確認付款，請稍後重新開啟此頁或聯絡客服。", status=502)
+
+        if result.get("returnCode") != "0000":
+            code = str(result.get("returnCode", "unknown"))
+            db_execute(
+                "UPDATE facialmonitor_orders SET status=?, updated_at=? WHERE order_id=?",
+                ("confirm_error_" + code, int(time.time()), order_id),
+            )
+            return facialmonitor_page("付款未完成", f"LINE Pay 回覆代碼：{code}。", status=502)
+
+        db_execute(
+            "UPDATE facialmonitor_orders SET status='paid_unfulfilled', updated_at=? WHERE order_id=?",
+            (int(time.time()), order_id),
+        )
+        order = db_one("SELECT * FROM facialmonitor_orders WHERE order_id=?", (order_id,))
+
+    if fulfill_facialmonitor_order(order):
+        db_execute(
+            "UPDATE facialmonitor_orders SET status='paid', updated_at=? WHERE order_id=?",
+            (int(time.time()), order_id),
+        )
+        return facialmonitor_page("付款成功", "1 次面舌診檢測已自動入帳，可以回到 LINE 開始檢測。", success=True)
+
+    return facialmonitor_page(
+        "付款成功，入帳處理中",
+        "款項已收到，但檢測次數尚在同步。系統重試前請勿再次付款；如未入帳請聯絡客服並提供付款時間。",
+        success=True,
+        status=202,
+    )
+
+
+@app.get("/api/facialmonitor/payments/cancel")
+def facialmonitor_cancel():
+    order_id = clean_text(request.args.get("orderId"), 48)
+    if order_id:
+        db_execute(
+            "UPDATE facialmonitor_orders SET status='canceled', updated_at=? "
+            "WHERE order_id=? AND status NOT IN ('paid', 'paid_unfulfilled')",
+            (int(time.time()), order_id),
+        )
+    return facialmonitor_page("已取消付款", "本次沒有扣款；需要時可回到 LINE 再次購買。")
 
 
 @app.get("/api/payments/cancel")
