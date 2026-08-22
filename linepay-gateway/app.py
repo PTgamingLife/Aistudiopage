@@ -9,6 +9,7 @@ import sqlite3
 import time
 import uuid
 from collections import defaultdict, deque
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -32,9 +33,19 @@ FACIALMONITOR_FULFILL_URL = os.environ.get(
     "FACIALMONITOR_FULFILL_URL",
     "https://wcemkmwrlvijxxwybrgs.supabase.co/functions/v1/payment-fulfill",
 ).strip()
-FACIALMONITOR_PRICE = 60
-FACIALMONITOR_CREDITS = 1
-FACIALMONITOR_PRODUCT = "facial-scan-single"
+FACIALMONITOR_PRODUCTS = {
+    # 舊商品保留，讓部署前已建立但尚未完成入帳的訂單仍可重試。
+    "facial-scan-single": {
+        "amount": 60,
+        "credits": 1,
+        "name": "面舌診檢測 1 次",
+    },
+    "facial-scan-annual": {
+        "amount": 680,
+        "credits": 12,
+        "name": "年費方案・面舌診檢測 12 次",
+    },
+}
 
 PLANS = {
     "earlybird": {"amount": 8800, "label": "早鳥價"},
@@ -50,7 +61,7 @@ _requests_by_ip = defaultdict(deque)
 
 def init_db():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS orders (
@@ -74,6 +85,7 @@ def init_db():
                 transaction_id TEXT UNIQUE,
                 sb_user_id TEXT NOT NULL,
                 line_user_id TEXT NOT NULL,
+                product_code TEXT NOT NULL DEFAULT 'facial-scan-single',
                 amount INTEGER NOT NULL,
                 credits INTEGER NOT NULL,
                 status TEXT NOT NULL,
@@ -82,15 +94,26 @@ def init_db():
             )
             """
         )
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(facialmonitor_orders)")
+        }
+        if "product_code" not in columns:
+            # SQLite 不允許 ALTER COLUMN；加欄位並給舊訂單安全的舊商品預設值。
+            conn.execute(
+                "ALTER TABLE facialmonitor_orders "
+                "ADD COLUMN product_code TEXT NOT NULL DEFAULT 'facial-scan-single'"
+            )
+        conn.commit()
 
 
 def db_execute(sql, params=()):
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.execute(sql, params)
+        conn.commit()
 
 
 def db_one(sql, params=()):
-    with sqlite3.connect(DB_PATH) as conn:
+    with closing(sqlite3.connect(DB_PATH)) as conn:
         conn.row_factory = sqlite3.Row
         return conn.execute(sql, params).fetchone()
 
@@ -147,8 +170,11 @@ def clean_text(value, max_length):
     return value.strip()[:max_length]
 
 
-def checkout_signature(user_id, line_user_id, expires):
+def checkout_signature(user_id, line_user_id, expires, product_code=None):
+    # 舊連結沒有商品碼，維持原簽章格式並只允許購買舊的單次商品。
     payload = f"{user_id}\n{line_user_id}\n{expires}"
+    if product_code:
+        payload += f"\n{product_code}"
     digest = hmac.new(
         FACIALMONITOR_CHECKOUT_SECRET.encode("utf-8"),
         payload.encode("utf-8"),
@@ -157,7 +183,7 @@ def checkout_signature(user_id, line_user_id, expires):
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def valid_checkout(user_id, line_user_id, expires, supplied_signature):
+def valid_checkout(user_id, line_user_id, expires, product_code, supplied_signature):
     if not FACIALMONITOR_CHECKOUT_SECRET or not supplied_signature:
         return False
     try:
@@ -170,7 +196,14 @@ def valid_checkout(user_id, line_user_id, expires, supplied_signature):
         return False
     if not line_user_id.startswith("U") or len(line_user_id) > 80:
         return False
-    expected = checkout_signature(user_id, line_user_id, expires_int)
+    if product_code not in FACIALMONITOR_PRODUCTS:
+        return False
+    expected = checkout_signature(
+        user_id,
+        line_user_id,
+        expires_int,
+        product_code if product_code != "facial-scan-single" else None,
+    )
     return hmac.compare_digest(expected, supplied_signature)
 
 
@@ -205,7 +238,7 @@ def fulfill_facialmonitor_order(order):
                 "transactionId": order["transaction_id"],
                 "userId": order["sb_user_id"],
                 "lineUserId": order["line_user_id"],
-                "productCode": FACIALMONITOR_PRODUCT,
+                "productCode": order["product_code"],
                 "amount": order["amount"],
                 "credits": order["credits"],
             },
@@ -379,36 +412,43 @@ def facialmonitor_start():
     user_id = clean_text(request.args.get("userId"), 36)
     line_user_id = clean_text(request.args.get("lineUserId"), 80)
     expires = clean_text(request.args.get("expires"), 12)
+    product_code = clean_text(request.args.get("productCode"), 40)
+    # 舊版 LINE 卡片沒有 productCode；舊簽章只對應 60 元／1 次。
+    product_code = product_code or "facial-scan-single"
     supplied_signature = clean_text(request.args.get("signature"), 64)
-    if not valid_checkout(user_id, line_user_id, expires, supplied_signature):
+    if not valid_checkout(
+        user_id, line_user_id, expires, product_code, supplied_signature
+    ):
         return facialmonitor_page("付款連結已失效", "請回到官方帳號，重新點選「購買次數」。", status=400)
 
+    product = FACIALMONITOR_PRODUCTS[product_code]
     order_id = f"FM{int(time.time())}{secrets.token_hex(4)}"
     now = int(time.time())
     db_execute(
         """INSERT INTO facialmonitor_orders
-           (order_id, sb_user_id, line_user_id, amount, credits, status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'created', ?, ?)""",
+           (order_id, sb_user_id, line_user_id, product_code, amount, credits,
+            status, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'created', ?, ?)""",
         (
-            order_id, user_id, line_user_id, FACIALMONITOR_PRICE,
-            FACIALMONITOR_CREDITS, now, now,
+            order_id, user_id, line_user_id, product_code, product["amount"],
+            product["credits"], now, now,
         ),
     )
 
     payload = {
-        "amount": FACIALMONITOR_PRICE,
+        "amount": product["amount"],
         "currency": "TWD",
         "orderId": order_id,
         "packages": [
             {
                 "id": order_id,
-                "amount": FACIALMONITOR_PRICE,
+                "amount": product["amount"],
                 "name": "看見健康 AI",
                 "products": [
                     {
-                        "name": "面舌診檢測 1 次",
+                        "name": product["name"],
                         "quantity": 1,
-                        "price": FACIALMONITOR_PRICE,
+                        "price": product["amount"],
                     }
                 ],
             }
@@ -460,7 +500,9 @@ def facialmonitor_confirm():
         return facialmonitor_page("付款驗證失敗", "訂單資料不一致，請聯絡客服。", status=400)
 
     if order["status"] == "paid":
-        return facialmonitor_page("付款成功", "1 次面舌診檢測已入帳。", success=True)
+        return facialmonitor_page(
+            "付款成功", f"{order['credits']} 次面舌診檢測已入帳。", success=True
+        )
 
     if order["status"] != "paid_unfulfilled":
         uri = f"/v4/payments/{transaction_id}/confirm"
@@ -490,7 +532,11 @@ def facialmonitor_confirm():
             "UPDATE facialmonitor_orders SET status='paid', updated_at=? WHERE order_id=?",
             (int(time.time()), order_id),
         )
-        return facialmonitor_page("付款成功", "1 次面舌診檢測已自動入帳，可以回到 LINE 開始檢測。", success=True)
+        return facialmonitor_page(
+            "付款成功",
+            f"{order['credits']} 次面舌診檢測已自動入帳，可以回到 LINE 開始檢測。",
+            success=True,
+        )
 
     return facialmonitor_page(
         "付款成功，入帳處理中",
