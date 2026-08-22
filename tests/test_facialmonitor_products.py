@@ -64,7 +64,10 @@ class FacialmonitorProductTests(unittest.TestCase):
         user_id = "00000000-0000-4000-8000-000000000002"
         line_user_id = "Uannual"
         expires = int(time.time()) + 300
-        signature = self.gateway.checkout_signature(user_id, line_user_id, expires)
+        product_code = "facial-scan-annual"
+        signature = self.gateway.checkout_signature(
+            user_id, line_user_id, expires, product_code
+        )
         captured = {}
 
         def fake_linepay_post(uri, payload, timeout):
@@ -84,6 +87,7 @@ class FacialmonitorProductTests(unittest.TestCase):
                     "userId": user_id,
                     "lineUserId": line_user_id,
                     "expires": str(expires),
+                    "productCode": product_code,
                     "signature": signature,
                 },
             )
@@ -98,6 +102,32 @@ class FacialmonitorProductTests(unittest.TestCase):
         self.assertEqual(order["product_code"], "facial-scan-annual")
         self.assertEqual(order["amount"], 680)
         self.assertEqual(order["credits"], 12)
+
+    def test_product_code_cannot_be_changed_after_signing(self):
+        user_id = "00000000-0000-4000-8000-000000000003"
+        line_user_id = "Utampered"
+        expires = int(time.time()) + 300
+        legacy_signature = self.gateway.checkout_signature(
+            user_id, line_user_id, expires
+        )
+
+        response = self.client.get(
+            "/facialmonitor/start",
+            query_string={
+                "userId": user_id,
+                "lineUserId": line_user_id,
+                "expires": str(expires),
+                "productCode": "facial-scan-annual",
+                "signature": legacy_signature,
+            },
+        )
+
+        self.assertEqual(response.status_code, 400)
+        order = self.gateway.db_one(
+            "SELECT * FROM facialmonitor_orders WHERE line_user_id=?",
+            (line_user_id,),
+        )
+        self.assertIsNone(order)
 
     def test_fulfillment_uses_product_stored_on_order(self):
         order = self.gateway.db_one(

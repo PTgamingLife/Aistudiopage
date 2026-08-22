@@ -46,7 +46,6 @@ FACIALMONITOR_PRODUCTS = {
         "name": "年費方案・面舌診檢測 12 次",
     },
 }
-FACIALMONITOR_CURRENT_PRODUCT = "facial-scan-annual"
 
 PLANS = {
     "earlybird": {"amount": 8800, "label": "早鳥價"},
@@ -171,8 +170,11 @@ def clean_text(value, max_length):
     return value.strip()[:max_length]
 
 
-def checkout_signature(user_id, line_user_id, expires):
+def checkout_signature(user_id, line_user_id, expires, product_code=None):
+    # 舊連結沒有商品碼，維持原簽章格式並只允許購買舊的單次商品。
     payload = f"{user_id}\n{line_user_id}\n{expires}"
+    if product_code:
+        payload += f"\n{product_code}"
     digest = hmac.new(
         FACIALMONITOR_CHECKOUT_SECRET.encode("utf-8"),
         payload.encode("utf-8"),
@@ -181,7 +183,7 @@ def checkout_signature(user_id, line_user_id, expires):
     return base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
 
 
-def valid_checkout(user_id, line_user_id, expires, supplied_signature):
+def valid_checkout(user_id, line_user_id, expires, product_code, supplied_signature):
     if not FACIALMONITOR_CHECKOUT_SECRET or not supplied_signature:
         return False
     try:
@@ -194,7 +196,14 @@ def valid_checkout(user_id, line_user_id, expires, supplied_signature):
         return False
     if not line_user_id.startswith("U") or len(line_user_id) > 80:
         return False
-    expected = checkout_signature(user_id, line_user_id, expires_int)
+    if product_code not in FACIALMONITOR_PRODUCTS:
+        return False
+    expected = checkout_signature(
+        user_id,
+        line_user_id,
+        expires_int,
+        product_code if product_code != "facial-scan-single" else None,
+    )
     return hmac.compare_digest(expected, supplied_signature)
 
 
@@ -403,11 +412,15 @@ def facialmonitor_start():
     user_id = clean_text(request.args.get("userId"), 36)
     line_user_id = clean_text(request.args.get("lineUserId"), 80)
     expires = clean_text(request.args.get("expires"), 12)
+    product_code = clean_text(request.args.get("productCode"), 40)
+    # 舊版 LINE 卡片沒有 productCode；舊簽章只對應 60 元／1 次。
+    product_code = product_code or "facial-scan-single"
     supplied_signature = clean_text(request.args.get("signature"), 64)
-    if not valid_checkout(user_id, line_user_id, expires, supplied_signature):
+    if not valid_checkout(
+        user_id, line_user_id, expires, product_code, supplied_signature
+    ):
         return facialmonitor_page("付款連結已失效", "請回到官方帳號，重新點選「購買次數」。", status=400)
 
-    product_code = FACIALMONITOR_CURRENT_PRODUCT
     product = FACIALMONITOR_PRODUCTS[product_code]
     order_id = f"FM{int(time.time())}{secrets.token_hex(4)}"
     now = int(time.time())
