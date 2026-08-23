@@ -1,7 +1,7 @@
 # Facialmonitor 年費商品：Lightsail 安全部署
 
 這份流程讓舊的 `facial-scan-single / NT$60 / 1 次` 與新的
-`facial-scan-annual / NT$680 / 12 次` 安全並存。
+`facial-scan-annual / NT$1,680 / 12 次（每月一次＋專業健康管理師建議與報告）` 安全並存。
 
 ## 上線順序
 
@@ -87,4 +87,3 @@ sudo systemctl restart linepay-gateway
 sudo systemctl is-active linepay-gateway
 curl --fail --silent --show-error https://pay-api.apricostudio.shop/health
 ```
-

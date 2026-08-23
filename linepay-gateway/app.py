@@ -41,9 +41,9 @@ FACIALMONITOR_PRODUCTS = {
         "name": "面舌診檢測 1 次",
     },
     "facial-scan-annual": {
-        "amount": 680,
+        "amount": 1680,
         "credits": 12,
-        "name": "年費方案・面舌診檢測 12 次",
+        "name": "年費健康管理方案・每月檢測＋專業建議報告",
     },
 }
 
