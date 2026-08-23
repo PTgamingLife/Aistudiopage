@@ -93,14 +93,14 @@ class FacialmonitorProductTests(unittest.TestCase):
             )
 
         self.assertEqual(response.status_code, 303)
-        self.assertEqual(captured["amount"], 680)
-        self.assertEqual(captured["packages"][0]["amount"], 680)
-        self.assertEqual(captured["packages"][0]["products"][0]["price"], 680)
+        self.assertEqual(captured["amount"], 1680)
+        self.assertEqual(captured["packages"][0]["amount"], 1680)
+        self.assertEqual(captured["packages"][0]["products"][0]["price"], 1680)
         order = self.gateway.db_one(
             "SELECT * FROM facialmonitor_orders WHERE transaction_id='tx-annual'"
         )
         self.assertEqual(order["product_code"], "facial-scan-annual")
-        self.assertEqual(order["amount"], 680)
+        self.assertEqual(order["amount"], 1680)
         self.assertEqual(order["credits"], 12)
 
     def test_product_code_cannot_be_changed_after_signing(self):
