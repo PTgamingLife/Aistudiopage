@@ -43,7 +43,7 @@ FACIALMONITOR_PRODUCTS = {
     "facial-scan-annual": {
         "amount": 1680,
         "credits": 12,
-        "name": "年費健康管理方案・每月檢測＋專業建議報告",
+        "name": "年費健康管理方案・每月檢測＋專業健康管理師建議與報告",
     },
 }
 
